@@ -9,6 +9,7 @@ import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
@@ -50,8 +51,31 @@ class ApiClient(private val prefsProvider: (() -> AppPreferences?)? = null) {
         }
     }
 
+    /**
+     * Last line of defence for the Authorization header: any request to this
+     * PBX under /api/mobile/ that reaches the wire without a token gets the
+     * current session's token attached here. Server-side forensics on one
+     * deployment showed authenticated endpoints receiving requests with no
+     * Authorization header at all immediately after a successful login, which
+     * signs the user out with SessionExpiry; with this interceptor a missing
+     * header can no longer leave the app.
+     */
+    private val authInterceptor = Interceptor { chain ->
+        val request = chain.request()
+        val session = prefsProvider?.invoke()?.sessionSnapshot()
+        val server = session?.serverUrl?.toHttpUrlOrNull()
+        if (session != null && server != null && request.header("Authorization") == null &&
+            request.url.host == server.host && request.url.port == server.port &&
+            request.url.encodedPath.startsWith(server.encodedPath.trimEnd('/') + "/api/mobile/")
+        ) {
+            chain.proceed(request.newBuilder().header("Authorization", "Bearer ${session.token}").build())
+        } else {
+            chain.proceed(request)
+        }
+    }
+
     private val client: OkHttpClient by lazy {
-        rawClient.newBuilder().addInterceptor(refreshInterceptor).build()
+        rawClient.newBuilder().addInterceptor(authInterceptor).addInterceptor(refreshInterceptor).build()
     }
 
     suspend fun refreshSavedSession(expected: AuthSession): Boolean = withContext(Dispatchers.IO) {
